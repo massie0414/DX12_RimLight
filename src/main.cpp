@@ -1,7 +1,8 @@
 // DirectX 12 リムライト サンプル
 //
 // リムライトの計算本体は shaders/RimLight.hlsl の ComputeRimLight() にある。
-// このファイルはウィンドウ、DirectX 12 の初期化、メッシュ生成、描画を担当する。
+// このファイルはウィンドウ、DirectX 12 の初期化、モデルの転送、描画を担当する。
+// 3D モデル（assets/hero.glb）の読み込みは Glb.h、動きの再生は Animation.h にある。
 
 #include <windows.h>
 #include <windowsx.h>
@@ -9,6 +10,7 @@
 #include <d3d12.h>
 #include <dxgi1_6.h>
 #include <d3dcompiler.h>
+#include <wincodec.h>
 #include <DirectXMath.h>
 
 #include <algorithm>
@@ -22,6 +24,9 @@
 #include <string>
 #include <vector>
 
+#include "Glb.h"
+#include "Animation.h"
+
 using namespace DirectX;
 using Microsoft::WRL::ComPtr;
 
@@ -31,20 +36,16 @@ using Microsoft::WRL::ComPtr;
 
 constexpr UINT        kFrameCount       = 2;
 constexpr UINT        kSampleCount      = 4; // 輪郭が主役なので MSAA でなめらかにする
-constexpr UINT        kObjectCount      = 3;
+constexpr UINT        kTextureCount     = 3; // ベースカラー、法線、ORM（粗さ・金属）
 constexpr UINT        kCbAlign          = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT; // 256
+constexpr UINT        kSceneCbSize      = kCbAlign;
+constexpr UINT        kBonesCbSize      = glb::kMaxBones * sizeof(XMFLOAT4X4);
 constexpr DXGI_FORMAT kBackBufferFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
 constexpr DXGI_FORMAT kRenderFormat     = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB; // 書き込み時にガンマ補正
 constexpr DXGI_FORMAT kDepthFormat      = DXGI_FORMAT_D32_FLOAT;
 constexpr float       kClearColor[4]    = { 0.008f, 0.010f, 0.018f, 1.0f };
 
 enum class RimMode : int { Off, Fresnel, Directional, RimOnly }; // HLSL の RIM_* と対応
-
-struct Vertex
-{
-    XMFLOAT3 position;
-    XMFLOAT3 normal;
-};
 
 // HLSL の cbuffer と同じ並び（float3 の直後にスカラーを置き 16 バイト境界に揃える）
 struct SceneConstants
@@ -60,29 +61,7 @@ struct SceneConstants
     float      pad;
 };
 
-struct ObjectConstants
-{
-    XMFLOAT4X4 world;
-    XMFLOAT3   baseColor;
-    float      pad;
-};
-
-static_assert(sizeof(SceneConstants) <= kCbAlign && sizeof(ObjectConstants) <= kCbAlign);
-
-struct MeshData
-{
-    std::vector<Vertex>   vertices;
-    std::vector<uint32_t> indices;
-};
-
-struct Mesh
-{
-    ComPtr<ID3D12Resource>   vertexBuffer;
-    ComPtr<ID3D12Resource>   indexBuffer;
-    D3D12_VERTEX_BUFFER_VIEW vbv{};
-    D3D12_INDEX_BUFFER_VIEW  ibv{};
-    UINT                     indexCount = 0;
-};
+static_assert(sizeof(SceneConstants) <= kSceneCbSize && kBonesCbSize % kCbAlign == 0);
 
 struct RimColor
 {
@@ -96,6 +75,14 @@ constexpr RimColor kRimColors[] = {
     { L"緑",   { 0.10f, 1.00f, 0.35f } },
     { L"白",   { 1.00f, 1.00f, 1.00f } },
 };
+
+struct Motion
+{
+    const wchar_t* label;
+    const char*    clip; // hero.glb に入っている動きの名前
+};
+
+constexpr Motion kMotions[] = { { L"待機", "Idle" }, { L"手を振る", "Wave" }, { L"歩く", "Walk" } };
 
 // ---------------------------------------------------------------------------
 // ヘルパー
@@ -131,109 +118,6 @@ D3D12_RESOURCE_BARRIER Transition(ID3D12Resource* resource, D3D12_RESOURCE_STATE
 }
 
 // ---------------------------------------------------------------------------
-// メッシュ生成
-// ---------------------------------------------------------------------------
-
-// 法線の向きに合わせて頂点順を整え、常に表面が時計回りになるように三角形を追加する
-void AddTriangle(MeshData& mesh, uint32_t a, uint32_t b, uint32_t c)
-{
-    const XMVECTOR pa = XMLoadFloat3(&mesh.vertices[a].position);
-    const XMVECTOR pb = XMLoadFloat3(&mesh.vertices[b].position);
-    const XMVECTOR pc = XMLoadFloat3(&mesh.vertices[c].position);
-    const XMVECTOR n  = XMLoadFloat3(&mesh.vertices[a].normal)
-                      + XMLoadFloat3(&mesh.vertices[b].normal)
-                      + XMLoadFloat3(&mesh.vertices[c].normal);
-    const XMVECTOR face = XMVector3Cross(pb - pa, pc - pa);
-    if (XMVectorGetX(XMVector3Dot(face, n)) < 0.0f)
-    {
-        std::swap(b, c);
-    }
-    mesh.indices.insert(mesh.indices.end(), { a, b, c });
-}
-
-// (rows + 1) x (columns + 1) 個の格子状の頂点を三角形でつなぐ
-void AddGridIndices(MeshData& mesh, uint32_t rows, uint32_t columns)
-{
-    for (uint32_t r = 0; r < rows; ++r)
-    {
-        for (uint32_t c = 0; c < columns; ++c)
-        {
-            const uint32_t i0 = r * (columns + 1) + c;
-            const uint32_t i1 = i0 + 1;
-            const uint32_t i2 = i0 + columns + 1;
-            const uint32_t i3 = i2 + 1;
-            AddTriangle(mesh, i0, i1, i2);
-            AddTriangle(mesh, i1, i3, i2);
-        }
-    }
-}
-
-MeshData CreateSphere(float radius, uint32_t stacks, uint32_t slices)
-{
-    MeshData mesh;
-    for (uint32_t i = 0; i <= stacks; ++i)
-    {
-        const float phi = XM_PI * i / stacks;
-        for (uint32_t j = 0; j <= slices; ++j)
-        {
-            const float theta = XM_2PI * j / slices;
-            const XMFLOAT3 n(std::sin(phi) * std::cos(theta), std::cos(phi), std::sin(phi) * std::sin(theta));
-            mesh.vertices.push_back({ { n.x * radius, n.y * radius, n.z * radius }, n });
-        }
-    }
-    AddGridIndices(mesh, stacks, slices);
-    return mesh;
-}
-
-// 閉曲線 curve(t)（t は 0～2π）に沿ってチューブを作る。曲線は原点を囲む形を想定。
-template <typename Curve>
-MeshData CreateTube(Curve curve, float radius, uint32_t segments, uint32_t sides)
-{
-    MeshData mesh;
-    for (uint32_t i = 0; i <= segments; ++i)
-    {
-        const float    t  = XM_2PI * i / segments;
-        const XMVECTOR p0 = curve(t);
-        const XMVECTOR p1 = curve(t + 0.01f);
-
-        // 接線と、原点からの向きを使って断面の基底を作る
-        const XMVECTOR tangent  = p1 - p0;
-        const XMVECTOR binormal = XMVector3Normalize(XMVector3Cross(tangent, p0 + p1));
-        const XMVECTOR normal   = XMVector3Normalize(XMVector3Cross(binormal, tangent));
-
-        for (uint32_t j = 0; j <= sides; ++j)
-        {
-            const float    angle = XM_2PI * j / sides;
-            const XMVECTOR n     = normal * std::cos(angle) + binormal * std::sin(angle);
-            Vertex v;
-            XMStoreFloat3(&v.position, p0 + n * radius);
-            XMStoreFloat3(&v.normal, n);
-            mesh.vertices.push_back(v);
-        }
-    }
-    AddGridIndices(mesh, segments, sides);
-    return mesh;
-}
-
-MeshData CreateTorus()
-{
-    return CreateTube(
-        [](float t) { return XMVectorSet(std::cos(t) * 0.75f, 0.0f, std::sin(t) * 0.75f, 0.0f); },
-        0.32f, 96, 48);
-}
-
-MeshData CreateTorusKnot()
-{
-    return CreateTube(
-        [](float t)
-        {
-            const float r = 0.55f * (2.0f + std::cos(3.0f * t)) * 0.65f;
-            return XMVectorSet(r * std::cos(2.0f * t), r * std::sin(2.0f * t), 0.40f * std::sin(3.0f * t), 0.0f);
-        },
-        0.22f, 320, 32);
-}
-
-// ---------------------------------------------------------------------------
 // アプリケーション本体
 // ---------------------------------------------------------------------------
 
@@ -263,9 +147,7 @@ public:
         CreatePipelineState();
         CreateConstantBuffers();
 
-        m_meshes[0] = CreateMesh(CreateSphere(0.95f, 48, 96));
-        m_meshes[1] = CreateMesh(CreateTorusKnot());
-        m_meshes[2] = CreateMesh(CreateTorus());
+        LoadModel();
 
         m_lastTime = std::chrono::steady_clock::now();
         UpdateTitle();
@@ -317,16 +199,16 @@ public:
         m_commandList->SetGraphicsRootSignature(m_rootSignature.Get());
         m_commandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
-        // 定数バッファーの先頭がシーン用、その後ろに物体ごとの分が並ぶ
+        // 定数バッファーの先頭がシーン用、その後ろがボーン行列
         const D3D12_GPU_VIRTUAL_ADDRESS cb = m_constantBuffers[frame]->GetGPUVirtualAddress();
+        ID3D12DescriptorHeap* heaps[] = { m_srvHeap.Get() };
+        m_commandList->SetDescriptorHeaps(1, heaps);
         m_commandList->SetGraphicsRootConstantBufferView(0, cb);
-        for (UINT i = 0; i < kObjectCount; ++i)
-        {
-            m_commandList->SetGraphicsRootConstantBufferView(1, cb + kCbAlign * (i + 1));
-            m_commandList->IASetVertexBuffers(0, 1, &m_meshes[i].vbv);
-            m_commandList->IASetIndexBuffer(&m_meshes[i].ibv);
-            m_commandList->DrawIndexedInstanced(m_meshes[i].indexCount, 1, 0, 0, 0);
-        }
+        m_commandList->SetGraphicsRootConstantBufferView(1, cb + kSceneCbSize);
+        m_commandList->SetGraphicsRootDescriptorTable(2, m_srvHeap->GetGPUDescriptorHandleForHeapStart());
+        m_commandList->IASetVertexBuffers(0, 1, &m_vbv);
+        m_commandList->IASetIndexBuffer(&m_ibv);
+        m_commandList->DrawIndexedInstanced(m_indexCount, 1, 0, 0, 0);
 
         // MSAA の描画結果をバックバッファーへ解決（Resolve）する
         ID3D12Resource* backBuffer = m_backBuffers[frame].Get();
@@ -363,6 +245,14 @@ public:
         case VK_RIGHT:  m_rimIntensity = std::min(m_rimIntensity + 0.1f, 10.0f); break;
         case VK_LEFT:   m_rimIntensity = std::max(m_rimIntensity - 0.1f, 0.0f);  break;
         case 'C':       m_colorIndex = (m_colorIndex + 1) % std::size(kRimColors); break;
+        case 'M':
+            m_motionIndex = (m_motionIndex + 1) % std::size(kMotions);
+            m_animator.Play(kMotions[m_motionIndex].clip);
+            break;
+        case 'F':
+            m_faceView       = !m_faceView;
+            m_cameraDistance = m_faceView ? 1.1f : 3.6f;
+            break;
         case VK_SPACE:  m_rotating = !m_rotating;         break;
         case VK_ESCAPE: DestroyWindow(m_hwnd);            return;
         default:        return;
@@ -372,13 +262,13 @@ public:
 
     void OrbitCamera(int dx, int dy)
     {
-        m_cameraYaw  += dx * 0.008f;
+        m_cameraYaw  -= dx * 0.008f;
         m_cameraPitch = std::clamp(m_cameraPitch + dy * 0.008f, -1.4f, 1.4f);
     }
 
     void ZoomCamera(float wheelSteps)
     {
-        m_cameraDistance = std::clamp(m_cameraDistance - wheelSteps * 0.5f, 3.5f, 15.0f);
+        m_cameraDistance = std::clamp(m_cameraDistance * std::pow(0.88f, wheelSteps), 0.5f, 9.0f);
     }
 
 private:
@@ -441,6 +331,10 @@ private:
         ThrowIfFailed(m_device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&m_rtvHeap)), "CreateDescriptorHeap(RTV)");
         heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
         ThrowIfFailed(m_device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&m_dsvHeap)), "CreateDescriptorHeap(DSV)");
+        heapDesc.NumDescriptors = kTextureCount;
+        heapDesc.Type           = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        heapDesc.Flags          = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+        ThrowIfFailed(m_device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&m_srvHeap)), "CreateDescriptorHeap(SRV)");
 
         for (auto& allocator : m_allocators)
         {
@@ -505,17 +399,33 @@ private:
 
     void CreateRootSignature()
     {
-        D3D12_ROOT_PARAMETER params[2]{};
-        for (UINT i = 0; i < 2; ++i) // b0: シーン、b1: 物体
+        D3D12_ROOT_PARAMETER params[3]{};
+        for (UINT i = 0; i < 2; ++i) // b0: シーン、b1: ボーン行列
         {
             params[i].ParameterType             = D3D12_ROOT_PARAMETER_TYPE_CBV;
             params[i].Descriptor.ShaderRegister = i;
             params[i].ShaderVisibility          = D3D12_SHADER_VISIBILITY_ALL;
         }
+        const D3D12_DESCRIPTOR_RANGE textures{ D3D12_DESCRIPTOR_RANGE_TYPE_SRV, kTextureCount, 0, 0, 0 }; // t0～t2
+        params[2].ParameterType    = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params[2].DescriptorTable  = { 1, &textures };
+        params[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+        D3D12_STATIC_SAMPLER_DESC sampler{};
+        sampler.Filter           = D3D12_FILTER_ANISOTROPIC;
+        sampler.MaxAnisotropy    = 8;
+        sampler.AddressU         = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        sampler.AddressV         = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        sampler.AddressW         = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        sampler.MaxLOD           = D3D12_FLOAT32_MAX;
+        sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
         D3D12_ROOT_SIGNATURE_DESC desc{};
-        desc.NumParameters = 2;
-        desc.pParameters   = params;
-        desc.Flags         = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+        desc.NumParameters     = static_cast<UINT>(std::size(params));
+        desc.pParameters       = params;
+        desc.NumStaticSamplers = 1;
+        desc.pStaticSamplers   = &sampler;
+        desc.Flags             = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
 
         ComPtr<ID3DBlob> blob, error;
         ThrowIfFailed(D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &error),
@@ -547,8 +457,11 @@ private:
         const ComPtr<ID3DBlob> ps   = CompileShader(path, "PSMain", "ps_5_1");
 
         const D3D12_INPUT_ELEMENT_DESC layout[] = {
-            { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, offsetof(Vertex, position), D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
-            { "NORMAL",   0, DXGI_FORMAT_R32G32B32_FLOAT, 0, offsetof(Vertex, normal),   D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+            { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT,    0, offsetof(glb::Vertex, pos),    D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+            { "NORMAL",   0, DXGI_FORMAT_R32G32B32_FLOAT,    0, offsetof(glb::Vertex, normal), D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+            { "TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT,       0, offsetof(glb::Vertex, uv),     D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+            { "BONE",     0, DXGI_FORMAT_R8G8B8A8_UINT,      0, offsetof(glb::Vertex, bone),   D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+            { "WEIGHT",   0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, offsetof(glb::Vertex, weight), D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
         };
 
         D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
@@ -564,7 +477,8 @@ private:
         desc.DSVFormat             = kDepthFormat;
 
         desc.RasterizerState.FillMode          = D3D12_FILL_MODE_SOLID;
-        desc.RasterizerState.CullMode          = D3D12_CULL_MODE_BACK;
+        desc.RasterizerState.CullMode          = D3D12_CULL_MODE_NONE; // マントなどの裏面も見える両面モデル
+        desc.RasterizerState.FrontCounterClockwise = TRUE;             // glTF は反時計回りが表
         desc.RasterizerState.DepthClipEnable   = TRUE;
         desc.RasterizerState.MultisampleEnable = TRUE;
 
@@ -610,30 +524,163 @@ private:
     {
         for (UINT i = 0; i < kFrameCount; ++i)
         {
-            m_constantBuffers[i] = CreateUploadBuffer(static_cast<UINT64>(kCbAlign) * (1 + kObjectCount));
+            m_constantBuffers[i] = CreateUploadBuffer(kSceneCbSize + kBonesCbSize);
             m_constantData[i]    = static_cast<uint8_t*>(MapForWrite(m_constantBuffers[i].Get())); // Map したまま使う
         }
     }
 
-    // 簡潔さを優先し、頂点・インデックスも UPLOAD ヒープに置く。
-    // 実際の製品では DEFAULT ヒープへコピーした方が描画が速い。
-    Mesh CreateMesh(const MeshData& data)
+    // --- モデルの転送 ------------------------------------------------------
+
+    // GPU 専用メモリ（DEFAULT ヒープ）にリソースを作る。中身は UPLOAD ヒープ経由でコピーする。
+    ComPtr<ID3D12Resource> CreateDefaultResource(const D3D12_RESOURCE_DESC& desc, D3D12_RESOURCE_STATES state)
     {
-        const UINT vbSize = static_cast<UINT>(data.vertices.size() * sizeof(Vertex));
-        const UINT ibSize = static_cast<UINT>(data.indices.size() * sizeof(uint32_t));
+        D3D12_HEAP_PROPERTIES heap{};
+        heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+        ComPtr<ID3D12Resource> resource;
+        ThrowIfFailed(m_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr,
+                                                        IID_PPV_ARGS(&resource)), "Create default resource");
+        return resource;
+    }
 
-        Mesh mesh;
-        mesh.vertexBuffer = CreateUploadBuffer(vbSize);
-        std::memcpy(MapForWrite(mesh.vertexBuffer.Get()), data.vertices.data(), vbSize);
-        mesh.vertexBuffer->Unmap(0, nullptr);
-        mesh.indexBuffer = CreateUploadBuffer(ibSize);
-        std::memcpy(MapForWrite(mesh.indexBuffer.Get()), data.indices.data(), ibSize);
-        mesh.indexBuffer->Unmap(0, nullptr);
+    ComPtr<ID3D12Resource> UploadBuffer(const void* data, UINT size, D3D12_RESOURCE_STATES after)
+    {
+        ComPtr<ID3D12Resource> upload = CreateUploadBuffer(size);
+        std::memcpy(MapForWrite(upload.Get()), data, size);
+        upload->Unmap(0, nullptr);
 
-        mesh.vbv        = { mesh.vertexBuffer->GetGPUVirtualAddress(), vbSize, sizeof(Vertex) };
-        mesh.ibv        = { mesh.indexBuffer->GetGPUVirtualAddress(), ibSize, DXGI_FORMAT_R32_UINT };
-        mesh.indexCount = static_cast<UINT>(data.indices.size());
-        return mesh;
+        // バッファーは COMMON で作り、コピー時に自動で COPY_DEST へ遷移する
+        ComPtr<ID3D12Resource> buffer = CreateDefaultResource(upload->GetDesc(), D3D12_RESOURCE_STATE_COMMON);
+        m_commandList->CopyBufferRegion(buffer.Get(), 0, upload.Get(), 0, size);
+        const D3D12_RESOURCE_BARRIER barrier = Transition(buffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, after);
+        m_commandList->ResourceBarrier(1, &barrier);
+        m_uploads.push_back(upload);
+        return buffer;
+    }
+
+    // PNG を展開し、縮小版（ミップマップ）を作って GPU へ送る
+    void LoadTexture(UINT slot, const std::vector<uint8_t>& png, bool srgb)
+    {
+        constexpr const char* kError = "Decode texture";
+        ComPtr<IWICImagingFactory>    wic;
+        ComPtr<IWICStream>            stream;
+        ComPtr<IWICBitmapDecoder>     decoder;
+        ComPtr<IWICBitmapFrameDecode> source;
+        ComPtr<IWICFormatConverter>   image;
+        ThrowIfFailed(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic)), kError);
+        ThrowIfFailed(wic->CreateStream(&stream), kError);
+        ThrowIfFailed(stream->InitializeFromMemory(const_cast<BYTE*>(png.data()), static_cast<DWORD>(png.size())), kError);
+        ThrowIfFailed(wic->CreateDecoderFromStream(stream.Get(), nullptr, WICDecodeMetadataCacheOnDemand, &decoder), kError);
+        ThrowIfFailed(decoder->GetFrame(0, &source), kError);
+        ThrowIfFailed(wic->CreateFormatConverter(&image), kError);
+        ThrowIfFailed(image->Initialize(source.Get(), GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone, nullptr, 0.0,
+                                        WICBitmapPaletteTypeCustom), kError);
+        UINT width = 0, height = 0;
+        ThrowIfFailed(image->GetSize(&width, &height), kError);
+
+        std::vector<std::vector<uint8_t>> mips(1);
+        mips[0].resize(static_cast<size_t>(width) * height * 4);
+        ThrowIfFailed(image->CopyPixels(nullptr, width * 4, static_cast<UINT>(mips[0].size()), mips[0].data()), kError);
+
+        // 2x2 画素の平均で縮小する。色は明るさが変わらないようにリニア空間で平均する。
+        const float gamma = srgb ? 2.2f : 1.0f;
+        float toLinear[256];
+        for (int i = 0; i < 256; ++i)
+        {
+            toLinear[i] = std::pow(i / 255.0f, gamma);
+        }
+        for (UINT w = width / 2, h = height / 2; w > 0 && h > 0 && mips.size() < 6; w /= 2, h /= 2)
+        {
+            const std::vector<uint8_t>& src      = mips.back();
+            const size_t                srcPitch = static_cast<size_t>(width >> (mips.size() - 1)) * 4;
+            std::vector<uint8_t>        dst(static_cast<size_t>(w) * h * 4);
+            for (size_t i = 0; i < dst.size(); ++i)
+            {
+                const size_t x = i / 4 % w, y = i / 4 / w;
+                const size_t p = y * 2 * srcPitch + x * 8 + i % 4;
+                const float  average = (toLinear[src[p]] + toLinear[src[p + 4]] +
+                                        toLinear[src[p + srcPitch]] + toLinear[src[p + srcPitch + 4]]) * 0.25f;
+                dst[i] = static_cast<uint8_t>(std::pow(average, 1.0f / gamma) * 255.0f + 0.5f);
+            }
+            mips.push_back(std::move(dst));
+        }
+
+        const UINT mipCount = static_cast<UINT>(mips.size());
+        D3D12_RESOURCE_DESC desc{};
+        desc.Dimension        = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        desc.Width            = width;
+        desc.Height           = height;
+        desc.DepthOrArraySize = 1;
+        desc.MipLevels        = static_cast<UINT16>(mipCount);
+        desc.Format           = srgb ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM;
+        desc.SampleDesc.Count = 1;
+        m_textures[slot] = CreateDefaultResource(desc, D3D12_RESOURCE_STATE_COPY_DEST);
+
+        std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> layouts(mipCount);
+        UINT64 totalSize = 0;
+        m_device->GetCopyableFootprints(&desc, 0, mipCount, 0, layouts.data(), nullptr, nullptr, &totalSize);
+        ComPtr<ID3D12Resource> upload = CreateUploadBuffer(totalSize);
+        auto* mapped = static_cast<uint8_t*>(MapForWrite(upload.Get()));
+        for (UINT mip = 0; mip < mipCount; ++mip)
+        {
+            const D3D12_SUBRESOURCE_FOOTPRINT& footprint = layouts[mip].Footprint;
+            const size_t rowSize = static_cast<size_t>(footprint.Width) * 4;
+            for (UINT y = 0; y < footprint.Height; ++y)
+            {
+                std::memcpy(mapped + layouts[mip].Offset + static_cast<size_t>(y) * footprint.RowPitch,
+                            mips[mip].data() + y * rowSize, rowSize);
+            }
+            D3D12_TEXTURE_COPY_LOCATION to{}, from{};
+            to.pResource         = m_textures[slot].Get();
+            to.Type              = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            to.SubresourceIndex  = mip;
+            from.pResource       = upload.Get();
+            from.Type            = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+            from.PlacedFootprint = layouts[mip];
+            m_commandList->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+        }
+        upload->Unmap(0, nullptr);
+        m_uploads.push_back(upload);
+
+        const D3D12_RESOURCE_BARRIER barrier = Transition(m_textures[slot].Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                                                          D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        m_commandList->ResourceBarrier(1, &barrier);
+
+        D3D12_CPU_DESCRIPTOR_HANDLE srv = m_srvHeap->GetCPUDescriptorHandleForHeapStart();
+        srv.ptr += static_cast<SIZE_T>(slot) * m_device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        m_device->CreateShaderResourceView(m_textures[slot].Get(), nullptr, srv);
+    }
+
+    void LoadModel()
+    {
+        m_model = glb::Load(ExeDirectory() + L"assets\\hero.glb");
+        m_animator.Init(m_model);
+
+        ThrowIfFailed(m_commandList->Reset(m_allocators[0].Get(), nullptr), "CommandList::Reset");
+
+        const UINT vbSize = static_cast<UINT>(m_model.vertices.size() * sizeof(glb::Vertex));
+        const UINT ibSize = static_cast<UINT>(m_model.indices.size() * sizeof(uint32_t));
+        m_vertexBuffer = UploadBuffer(m_model.vertices.data(), vbSize, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+        m_indexBuffer  = UploadBuffer(m_model.indices.data(), ibSize, D3D12_RESOURCE_STATE_INDEX_BUFFER);
+        m_vbv        = { m_vertexBuffer->GetGPUVirtualAddress(), vbSize, sizeof(glb::Vertex) };
+        m_ibv        = { m_indexBuffer->GetGPUVirtualAddress(), ibSize, DXGI_FORMAT_R32_UINT };
+        m_indexCount = static_cast<UINT>(m_model.indices.size());
+
+        LoadTexture(0, m_model.baseColor, true);
+        LoadTexture(1, m_model.normal, false);
+        LoadTexture(2, m_model.orm, false);
+
+        ThrowIfFailed(m_commandList->Close(), "CommandList::Close");
+        ID3D12CommandList* lists[] = { m_commandList.Get() };
+        m_queue->ExecuteCommandLists(1, lists);
+        WaitForGpu();
+
+        // GPU へ送り終えたので、CPU 側の分は捨てる（骨組みと動きのデータは再生に使う）
+        m_uploads.clear();
+        m_model.vertices  = {};
+        m_model.indices   = {};
+        m_model.baseColor = {};
+        m_model.normal    = {};
+        m_model.orm       = {};
     }
 
     // --- 毎フレームの処理 --------------------------------------------------
@@ -647,17 +694,25 @@ private:
         {
             m_angle = std::fmod(m_angle + elapsed * 0.6f, XM_2PI);
         }
+        m_animator.Update(elapsed);
+        if (m_motionIndex != 0 && m_animator.Name() == kMotions[0].clip)
+        {
+            m_motionIndex = 0; // 手を振り終えると自動で待機に戻る
+            UpdateTitle();
+        }
     }
 
     void WriteConstants(UINT frame)
     {
-        const XMVECTOR eye = XMVectorSet(
-            m_cameraDistance * std::cos(m_cameraPitch) * std::sin(m_cameraYaw),
-            m_cameraDistance * std::sin(m_cameraPitch),
-            -m_cameraDistance * std::cos(m_cameraPitch) * std::cos(m_cameraYaw), 1.0f);
+        // glTF に合わせて右手座標系を使う。モデルの正面は +Z。
+        const XMVECTOR target = XMVectorSet(0.0f, m_faceView ? 1.55f : 0.92f, 0.0f, 1.0f);
+        const XMVECTOR eye    = target + m_cameraDistance * XMVectorSet(
+            std::cos(m_cameraPitch) * std::sin(m_cameraYaw),
+            std::sin(m_cameraPitch),
+            std::cos(m_cameraPitch) * std::cos(m_cameraYaw), 0.0f);
         const float    aspect = static_cast<float>(m_width) / static_cast<float>(m_height);
-        const XMMATRIX view   = XMMatrixLookAtLH(eye, XMVectorZero(), XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f));
-        const XMMATRIX proj   = XMMatrixPerspectiveFovLH(XMConvertToRadians(40.0f), aspect, 0.1f, 100.0f);
+        const XMMATRIX view   = XMMatrixLookAtRH(eye, target, XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f));
+        const XMMATRIX proj   = XMMatrixPerspectiveFovRH(XMConvertToRadians(35.0f), aspect, 0.05f, 50.0f);
 
         SceneConstants scene{};
         XMStoreFloat4x4(&scene.viewProj, view * proj);
@@ -667,34 +722,23 @@ private:
         scene.rimIntensity = m_rimIntensity;
         scene.rimMode      = static_cast<int>(m_rimMode);
         // 主光源は左上手前、リム用ライトは右上の奥（物体の背後）に置く
-        XMStoreFloat3(&scene.toKeyLight, XMVector3Normalize(XMVectorSet(-0.6f, 0.7f, -0.6f, 0.0f)));
-        XMStoreFloat3(&scene.toRimLight, XMVector3Normalize(XMVectorSet(0.8f, 0.5f, 0.6f, 0.0f)));
+        XMStoreFloat3(&scene.toKeyLight, XMVector3Normalize(XMVectorSet(-0.6f, 0.7f, 0.6f, 0.0f)));
+        XMStoreFloat3(&scene.toRimLight, XMVector3Normalize(XMVectorSet(0.9f, 0.4f, -0.4f, 0.0f)));
         std::memcpy(m_constantData[frame], &scene, sizeof(scene));
 
-        const XMMATRIX worlds[kObjectCount] = {
-            XMMatrixTranslation(-2.6f, 0.0f, 0.0f),
-            XMMatrixRotationY(m_angle),
-            XMMatrixRotationX(m_angle) * XMMatrixRotationZ(0.4f) * XMMatrixTranslation(2.6f, 0.0f, 0.0f),
-        };
-        constexpr XMFLOAT3 colors[kObjectCount] = {
-            { 0.55f, 0.10f, 0.10f }, { 0.35f, 0.35f, 0.40f }, { 0.10f, 0.30f, 0.25f },
-        };
-        for (UINT i = 0; i < kObjectCount; ++i)
-        {
-            ObjectConstants object{};
-            XMStoreFloat4x4(&object.world, worlds[i]);
-            object.baseColor = colors[i];
-            std::memcpy(m_constantData[frame] + kCbAlign * (i + 1), &object, sizeof(object));
-        }
+        // 向き（回転）はボーン行列に含めて渡す
+        XMFLOAT4X4 bones[glb::kMaxBones]{};
+        m_animator.Skin(m_animator.Bones(), XMMatrixRotationY(m_angle), bones);
+        std::memcpy(m_constantData[frame] + kSceneCbSize, bones, sizeof(bones));
     }
 
     void UpdateTitle()
     {
         static const wchar_t* const names[] = { L"なし", L"フレネル", L"指向性", L"リムのみ" };
         wchar_t title[256];
-        swprintf_s(title, L"DX12 リムライト | モード[1-4]: %s | 指数[↑↓]: %.2f | 強さ[←→]: %.1f | 色[C]: %s | 回転[Space]: %s",
+        swprintf_s(title, L"DX12 リムライト | モード[1-4]: %s | 指数[↑↓]: %.2f | 強さ[←→]: %.1f | 色[C]: %s | 動き[M]: %s | 回転[Space]: %s",
                    names[static_cast<int>(m_rimMode)], m_rimPower, m_rimIntensity,
-                   kRimColors[m_colorIndex].name, m_rotating ? L"ON" : L"OFF");
+                   kRimColors[m_colorIndex].name, kMotions[m_motionIndex].label, m_rotating ? L"ON" : L"OFF");
         SetWindowTextW(m_hwnd, title);
     }
 
@@ -737,7 +781,17 @@ private:
     ComPtr<ID3D12PipelineState>       m_pipelineState;
     ComPtr<ID3D12Resource>            m_constantBuffers[kFrameCount];
     uint8_t*                          m_constantData[kFrameCount]{};
-    Mesh                              m_meshes[kObjectCount];
+    ComPtr<ID3D12DescriptorHeap>      m_srvHeap;
+    ComPtr<ID3D12Resource>            m_vertexBuffer;
+    ComPtr<ID3D12Resource>            m_indexBuffer;
+    ComPtr<ID3D12Resource>            m_textures[kTextureCount];
+    std::vector<ComPtr<ID3D12Resource>> m_uploads; // 転送が終わるまで残しておく
+    D3D12_VERTEX_BUFFER_VIEW          m_vbv{};
+    D3D12_INDEX_BUFFER_VIEW           m_ibv{};
+    UINT                              m_indexCount = 0;
+
+    glb::Model m_model;
+    Animator   m_animator;
 
     ComPtr<ID3D12Fence> m_fence;
     HANDLE              m_fenceEvent = nullptr;
@@ -746,14 +800,16 @@ private:
 
     // 操作で変わる設定
     RimMode m_rimMode        = RimMode::Fresnel;
-    float   m_rimPower       = 3.0f;
-    float   m_rimIntensity   = 1.5f;
+    float   m_rimPower       = 3.5f;
+    float   m_rimIntensity   = 2.5f;
     size_t  m_colorIndex     = 0;
+    size_t  m_motionIndex    = 0;
+    bool    m_faceView       = false;
     bool    m_rotating       = true;
     float   m_angle          = 0.0f;
     float   m_cameraYaw      = 0.0f;
-    float   m_cameraPitch    = 0.2f;
-    float   m_cameraDistance = 7.5f;
+    float   m_cameraPitch    = 0.08f;
+    float   m_cameraDistance = 3.6f;
     std::chrono::steady_clock::time_point m_lastTime;
 };
 
@@ -879,13 +935,21 @@ int Run(HINSTANCE instance, int showCommand)
 
 int WINAPI wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE, _In_ PWSTR, _In_ int showCommand)
 {
+    if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) // PNG の展開（WIC）に必要
+    {
+        return 1;
+    }
+    int exitCode = 1;
     try
     {
-        return Run(instance, showCommand);
+        exitCode = Run(instance, showCommand);
     }
     catch (const std::exception& e)
     {
-        MessageBoxA(nullptr, e.what(), "DX12_RimLight", MB_OK | MB_ICONERROR);
-        return 1;
+        wchar_t message[2048]{};
+        MultiByteToWideChar(CP_UTF8, 0, e.what(), -1, message, static_cast<int>(std::size(message)) - 1);
+        MessageBoxW(nullptr, message, L"DX12_RimLight", MB_OK | MB_ICONERROR);
     }
+    CoUninitialize();
+    return exitCode;
 }

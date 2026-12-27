@@ -23,18 +23,24 @@ cbuffer SceneConstants : register(b0)
     float  g_pad0;
 };
 
-// C++ 側の ObjectConstants と同じ並びにすること
-cbuffer ObjectConstants : register(b1)
+// ボーン行列（モデルの向きを含む）
+cbuffer BoneConstants : register(b1)
 {
-    row_major float4x4 g_world; // 回転・平行移動・均等スケールのみを想定
-    float3 g_baseColor;
-    float  g_pad1;
+    row_major float4x4 g_bones[64];
 };
+
+Texture2D    g_baseColorTex : register(t0);
+Texture2D    g_normalTex    : register(t1);
+Texture2D    g_ormTex       : register(t2); // G = 粗さ、B = 金属
+SamplerState g_sampler      : register(s0);
 
 struct VSInput
 {
     float3 position : POSITION;
     float3 normal   : NORMAL;
+    float2 uv       : TEXCOORD;
+    uint4  bone     : BONE;
+    float4 weight   : WEIGHT;
 };
 
 struct PSInput
@@ -42,15 +48,24 @@ struct PSInput
     float4 position : SV_POSITION;
     float3 worldPos : TEXCOORD0;
     float3 normal   : TEXCOORD1;
+    float2 uv       : TEXCOORD2;
 };
 
 PSInput VSMain(VSInput input)
 {
+    // 最大 4 本のボーンの動きを重みに応じて混ぜる（スキニング）
+    float4x4 world = g_bones[input.bone.x] * input.weight.x
+                   + g_bones[input.bone.y] * input.weight.y
+                   + g_bones[input.bone.z] * input.weight.z
+                   + g_bones[input.bone.w] * input.weight.w;
+    world /= max(dot(input.weight, 1.0f), 1e-5f);
+
     PSInput output;
-    float4 worldPos = mul(float4(input.position, 1.0f), g_world);
+    float4 worldPos = float4(mul(float4(input.position, 1.0f), world).xyz, 1.0f);
     output.position = mul(worldPos, g_viewProj);
     output.worldPos = worldPos.xyz;
-    output.normal   = mul(input.normal, (float3x3)g_world);
+    output.normal   = mul(input.normal, (float3x3)world);
+    output.uv       = input.uv;
     return output;
 }
 
@@ -77,25 +92,70 @@ float3 ComputeRimLight(float3 N, float3 V)
     return g_rimColor * (rim * g_rimIntensity);
 }
 
-float4 PSMain(PSInput input) : SV_TARGET
+// 法線マップを適用する。接線は位置と UV の画面上の変化量から求める。
+float3 ApplyNormalMap(float3 N, float3 worldPos, float2 uv)
 {
-    float3 N = normalize(input.normal); // 補間で長さが変わるため再度正規化する
-    float3 V = normalize(g_cameraPos - input.worldPos);
-    float3 rim = ComputeRimLight(N, V);
+    float3 dp1 = ddx(worldPos), dp2 = ddy(worldPos);
+    float2 du1 = ddx(uv),       du2 = ddy(uv);
+    float3 q1 = cross(N, dp1),  q2 = cross(dp2, N);
+    float3 T = q2 * du1.x + q1 * du2.x;
+    float3 B = q2 * du1.y + q1 * du2.y;
+    float  scale = rsqrt(max(max(dot(T, T), dot(B, B)), 1e-20f));
+    scale *= dot(cross(dp1, dp2), N) < 0.0f ? -1.0f : 1.0f;
 
+    float3 t = g_normalTex.Sample(g_sampler, uv).xyz * 2.0f - 1.0f;
+    return normalize(T * (scale * t.x) - B * (scale * t.y) + N * max(t.z, 0.1f));
+}
+
+// 周囲の景色の代わり（上は夜空、下は暗い床）。鎧への映り込みに使う。
+float3 Environment(float3 direction, float roughness)
+{
+    float width = lerp(0.1f, 0.9f, roughness);
+    return lerp(float3(0.015f, 0.014f, 0.013f), float3(0.07f, 0.08f, 0.10f), smoothstep(-width, width, direction.y));
+}
+
+// 通常のライティング（GGX による主光源 + 簡易的な環境光）
+float3 ComputeBaseLighting(float3 N, float3 V, float2 uv)
+{
+    float3 baseColor = g_baseColorTex.Sample(g_sampler, uv).rgb;
+    float2 orm       = g_ormTex.Sample(g_sampler, uv).gb;
+    float  roughness = clamp(orm.x, 0.15f, 1.0f);
+    float  metallic  = orm.y;
+
+    float3 L = g_toKeyLight;
+    float3 H = normalize(L + V);
+    float NdotL = saturate(dot(N, L));
+    float NdotV = saturate(dot(N, V)) + 1e-4f;
+    float NdotH = saturate(dot(N, H));
+
+    float3 F0 = lerp(0.04f, baseColor, metallic);
+    float3 F  = F0 + (1.0f - F0) * pow(1.0f - saturate(dot(V, H)), 5.0f);
+    float  a2 = pow(roughness, 4.0f);
+    float  d  = NdotH * NdotH * (a2 - 1.0f) + 1.0f;
+    float  k  = (roughness + 1.0f) * (roughness + 1.0f) / 8.0f;
+    float  DG = a2 / (d * d) / (4.0f * (NdotV * (1.0f - k) + k) * (NdotL * (1.0f - k) + k));
+
+    float3 diffuse = baseColor * (1.0f - metallic);
+    float3 direct  = (diffuse * (1.0f - F) + DG * F) * NdotL * 0.6f;
+    float3 ambient = diffuse * Environment(N, 1.0f) + F0 * Environment(reflect(-V, N), roughness);
+    return direct + ambient;
+}
+
+float4 PSMain(PSInput input, bool isFront : SV_IsFrontFace) : SV_TARGET
+{
+    float3 V = normalize(g_cameraPos - input.worldPos);
+    float3 N = normalize(input.normal) * (isFront ? 1.0f : -1.0f); // 裏面（マントの内側など）は法線を反転する
+
+    // リムには法線マップ適用前のなめらかな法線を使う。
+    // 細かい凹凸に反応して光が散らばるのを防ぎ、輪郭をきれいに出すため。
+    float3 rim = ComputeRimLight(N, V);
     if (g_rimMode == RIM_ONLY)
     {
         return float4(rim, 1.0f);
     }
 
-    // 通常のライティング（環境光 + ランバート拡散 + Blinn-Phong 鏡面反射）
-    float3 L = g_toKeyLight;
-    float3 H = normalize(L + V);
-    float  NdotL    = saturate(dot(N, L));
-    float3 ambient  = g_baseColor * 0.04f;
-    float3 diffuse  = g_baseColor * NdotL * 0.6f;
-    float  specular = (NdotL > 0.0f) ? pow(saturate(dot(N, H)), 48.0f) * 0.25f : 0.0f;
+    float3 color = ComputeBaseLighting(ApplyNormalMap(N, input.worldPos, input.uv), V, input.uv);
 
     // リムライトは最後に加算する
-    return float4(ambient + diffuse + specular + rim, 1.0f);
+    return float4(color + rim, 1.0f);
 }
